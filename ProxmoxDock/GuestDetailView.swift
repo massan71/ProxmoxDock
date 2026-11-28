@@ -207,7 +207,9 @@ struct GuestDetailView: View {
                     Button(start ? "Roll Back and Start" : "Roll Back", role: .destructive) {
                         Task {
                             await store.run("Roll back \(g.displayName) to \(s.name)", node: g.node, guestID: g.id,
-                                            privilege: "VM.Snapshot.Rollback on /vms/\(g.vmid)") {
+                                            privilege: start && g.kind == .lxc
+                                                ? "VM.Snapshot.Rollback and, since Proxmox VE 9.3, VM.PowerMgmt on /vms/\(g.vmid) (a container that starts after the rollback needs both)"
+                                                : "VM.Snapshot.Rollback on /vms/\(g.vmid)\(start ? " and VM.PowerMgmt to start it" : "")") {
                                 try await $0.rollback(g, snapshot: s.name, start: start)
                             }
                             await loadSnapshots()

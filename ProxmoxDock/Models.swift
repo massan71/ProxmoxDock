@@ -654,3 +654,58 @@ struct NotBackedUp: Decodable {
         vmid = c.int("vmid") ?? 0
     }
 }
+
+// MARK: - API token (GET /access/users/{userid}/token/{tokenid})
+
+struct TokenInfo: Decodable {
+    var expire: Double?
+    var privsep: Bool?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        expire = c.double("expire")
+        privsep = c.bool("privsep")
+    }
+
+    /// nil when the token never expires (expire missing or 0).
+    var expiryDate: Date? { expire.flatMap { $0 > 0 ? $0.asDate : nil } }
+}
+
+/// An entry of GET /access/users?full=1 (the list always includes the authenticated user).
+struct PVEUser: Decodable {
+    var userid: String
+    var expire: Double?
+    var tokens: [Token]
+
+    struct Token: Decodable {
+        var tokenid: String
+        var expire: Double?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyCodingKey.self)
+            tokenid = c.string("tokenid") ?? ""
+            expire = c.double("expire")
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        userid = c.string("userid") ?? ""
+        expire = c.double("expire")
+        tokens = (try? c.decodeIfPresent([Token].self, forKey: AnyCodingKey("tokens"))) ?? nil ?? []
+    }
+
+    /// A token without its own expiry uses the user's ("same as user"); 0 means no expiry.
+    func tokenExpiry(_ tokenid: String) -> TokenExpiry? {
+        guard let token = tokens.first(where: { $0.tokenid == tokenid }) else { return nil }
+        let raw = token.expire ?? expire ?? 0
+        return raw > 0 ? .expires(raw.asDate) : .never
+    }
+}
+
+/// What the app knows about the token's expiry. Proxmox VE 9.3 can require expiring tokens.
+enum TokenExpiry: Equatable {
+    case unknown
+    case never
+    case expires(Date)
+    case unreadable(String)
+}

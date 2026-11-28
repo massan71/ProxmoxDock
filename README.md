@@ -39,7 +39,7 @@ Requires macOS 14 or later (universal: Apple silicon and Intel) and Proxmox VE w
 1. In the Proxmox web interface: **Datacenter → Permissions → API Tokens → Add**. Note the token ID (e.g. `root@pam!proxmoxdock`) and the secret, which is shown only once.
 2. With *Privilege Separation* on (the default), give the token permissions under **Permissions → Add → API Token Permission**:
    - viewing: **PVEAuditor** on `/`
-   - power actions: **VM.PowerMgmt**; snapshots: **VM.Snapshot** (and **VM.Snapshot.Rollback**); backups: **VM.Backup** plus **Datastore.AllocateSpace** on the backup storage — for example the **PVEVMAdmin** role on `/vms` and **PVEDatastoreUser** on the backup storage
+   - power actions: **VM.PowerMgmt**; snapshots: **VM.Snapshot** (and **VM.Snapshot.Rollback**; since Proxmox VE 9.3, rolling back a container and starting it also needs **VM.PowerMgmt**); backups: **VM.Backup** plus **Datastore.AllocateSpace** on the backup storage — for example the **PVEVMAdmin** role on `/vms` and **PVEDatastoreUser** on the backup storage
 3. In ProxmoxDock open **Settings** (⌘,), enter the server URL (port 8006 is added if missing), token ID and secret, then click **Save and Test**.
 4. Allow ProxmoxDock to access the local network when macOS asks.
 
@@ -62,6 +62,10 @@ On every refresh ProxmoxDock checks storage availability, ZFS pool health (`zpoo
 ### Consoles
 
 Proxmox doesn't allow API tokens to open consoles, so the console window shows the Proxmox login page the first time: log in with your Proxmox user (for example `root`, realm *Linux PAM*) and the console opens right after. The login ticket is kept for about two hours, so later consoles open directly. The password is handled by the Proxmox page itself; ProxmoxDock never sees or stores it. The user needs the console privileges (**VM.Console** for guests, **Sys.Console** for node shells). Each console window also has **Open in Browser**.
+
+### Token expiry
+
+Proxmox VE 9.3 can require API tokens to expire. ProxmoxDock reads its token's expiry every 6 hours from the user list (`/access/users?full=1`, which always includes the authenticated user and needs no extra privilege; a token without its own expiry uses the user's), shows it in Settings, reports a problem 7 days before it expires, and says so plainly when an expired token is rejected. If the expiry can't be read at all, Settings says so.
 
 ### Certificates
 

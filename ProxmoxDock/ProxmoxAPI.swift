@@ -245,6 +245,28 @@ struct ProxmoxAPI {
     func updates(node: String) async throws -> [AptPackage] { try await get("/nodes/\(enc(node))/apt/update") }
     func cephHealth() async throws -> CephHealth { try await get("/cluster/ceph/status") }
 
+    // MARK: Token
+
+    /// The token's expiry from GET /access/users?full=1, which needs no special privilege and always
+    /// lists the authenticated user with its tokens. Falls back to the token's own endpoint.
+    func tokenExpiry() async throws -> TokenExpiry {
+        let parts = tokenID.split(separator: "!", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { throw APIError.notConfigured }
+        if let users: [PVEUser] = try? await get("/access/users", query: [URLQueryItem(name: "full", value: "1")]),
+           let me = users.first(where: { $0.userid == parts[0] }),
+           let expiry = me.tokenExpiry(parts[1]) {
+            return expiry
+        }
+        return try await tokenInfo().expiryDate.map(TokenExpiry.expires) ?? .never
+    }
+
+    /// The API token's own settings, including its expiry ("user@realm!tokenid" is split into both parts).
+    func tokenInfo() async throws -> TokenInfo {
+        let parts = tokenID.split(separator: "!", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { throw APIError.notConfigured }
+        return try await get("/access/users/\(enc(parts[0]))/token/\(enc(parts[1]))")
+    }
+
     // MARK: Backups
 
     /// Backups on one storage (optionally of one guest). Needs Datastore.Audit on the storage.

@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that needs attention; the Dock badge shows how many there are.
 struct Problem: Identifiable, Hashable {
-    enum Kind { case nodeOffline, quorum, failedTask, storageFull, storageUnavailable, zfs, disk, ha, ceph, updates, backup }
+    enum Kind { case nodeOffline, quorum, failedTask, storageFull, storageUnavailable, zfs, disk, ha, ceph, updates, backup, token }
     var kind: Kind
     var title: String
     var detail: String
@@ -20,6 +20,7 @@ struct Problem: Identifiable, Hashable {
         case .ceph: return "circle.hexagongrid"
         case .updates: return "arrow.down.circle"
         case .backup: return "externaldrive.badge.timemachine"
+        case .token: return "key.fill"
         }
     }
 }
@@ -37,6 +38,20 @@ enum Health {
     /// Whether the cluster has Ceph storage (only then is Ceph's health queried).
     static func usesCeph(_ resources: [ClusterResource]) -> Bool {
         resources.contains { $0.type == "storage" && ["rbd", "cephfs"].contains($0.plugintype ?? "") }
+    }
+
+    /// A problem when the API token expires within `warnDays` days, or has expired.
+    static func tokenProblem(expiry: Date?, now: Date = Date(), warnDays: Int = 7) -> Problem? {
+        guard let expiry else { return nil }
+        let days = expiry.timeIntervalSince(now) / 86400
+        if days <= 0 {
+            return Problem(kind: .token, title: "The API token has expired", detail: "Expired \(Fmt.dateTime(expiry)): create a new token in Proxmox and enter it in Settings",
+                           id: "token-expired")
+        }
+        guard days <= Double(warnDays) else { return nil }
+        let left = days < 1 ? "in less than a day" : "in \(Int(days.rounded(.down))) day\(Int(days) == 1 ? "" : "s")"
+        return Problem(kind: .token, title: "The API token expires \(left)", detail: "On \(Fmt.dateTime(expiry)): renew it in Proxmox (Datacenter → Permissions → API Tokens)",
+                       id: "token-expires")
     }
 
     /// Dismissed problems stay hidden only while they last: once a problem is gone, its dismissal is

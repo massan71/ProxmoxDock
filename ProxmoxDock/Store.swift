@@ -30,8 +30,8 @@ final class Store: ObservableObject {
 
     // Settings
     @Published var baseURL: String { didSet { UserDefaults.standard.set(baseURL, forKey: "baseURL") } }
-    @Published var tokenID: String { didSet { UserDefaults.standard.set(tokenID, forKey: "tokenID") } }
-    @Published var secret: String { didSet { Keychain.save(secret) } }
+    @Published var tokenID: String { didSet { UserDefaults.standard.set(tokenID, forKey: "tokenID"); resetTokenInfo() } }
+    @Published var secret: String { didSet { Keychain.save(secret); resetTokenInfo() } }
     @Published var pinnedFingerprint: String? {
         didSet {
             UserDefaults.standard.set(pinnedFingerprint, forKey: "pinnedFingerprint")
@@ -74,6 +74,18 @@ final class Store: ObservableObject {
     /// VMIDs not in any backup job (nil: unknown, e.g. the token lacks Sys.Audit)
     @Published var notCovered: Set<Int>?
     @Published var backupScanned: Date?
+    /// The token's expiry, read every 6 hours (Proxmox VE 9.3 can require expiring tokens)
+    /// Kept across launches, so an expired token is recognised even when the first refresh fails
+    @Published var tokenExpiry: TokenExpiry = .unknown {
+        didSet {
+            switch tokenExpiry {
+            case .expires(let date): UserDefaults.standard.set(date.timeIntervalSince1970, forKey: "tokenExpiry")
+            case .never: UserDefaults.standard.set(0.0, forKey: "tokenExpiry")
+            case .unknown, .unreadable: UserDefaults.standard.removeObject(forKey: "tokenExpiry")
+            }
+        }
+    }
+    private var tokenCheckedAt: Date?
     /// IDs of problems the user dismissed (persisted; forgotten once the problem is gone)
     @Published var dismissed: Set<String> {
         didSet { UserDefaults.standard.set(Array(dismissed), forKey: "dismissedProblems") }
@@ -120,6 +132,7 @@ final class Store: ObservableObject {
         backupIgnoreTag = d.string(forKey: "backupIgnoreTag") ?? "nobackup"
         warnNotCovered = d.object(forKey: "warnNotCovered") as? Bool ?? true
         dismissed = Set(d.stringArray(forKey: "dismissedProblems") ?? [])
+        if let t = d.object(forKey: "tokenExpiry") as? Double { tokenExpiry = t > 0 ? .expires(t.asDate) : .never }
         CertificateTrust.shared.pinned = pinnedFingerprint
     }
 
@@ -150,6 +163,7 @@ final class Store: ObservableObject {
 
     var allProblems: [Problem] {
         var out: [Problem] = []
+        if case .expires(let date) = tokenExpiry, let p = Health.tokenProblem(expiry: date) { out.append(p) }
         for n in nodes where !n.online {
             out.append(Problem(kind: .nodeOffline, title: "Node \(n.name) is offline", detail: "", id: "node-\(n.name)"))
         }
@@ -309,6 +323,7 @@ final class Store: ObservableObject {
             await loadHealth(api: api, resources: lastResources)
             await loadAddresses(api: api)
             await loadBackups(api: api)
+            await loadTokenInfo(api: api)
             notifyChanges()
         }
 
@@ -466,7 +481,30 @@ final class Store: ObservableObject {
         }
     }
 
+    private func resetTokenInfo() {
+        tokenExpiry = .unknown
+        tokenCheckedAt = nil
+    }
+
+    /// Reads the token's expiry at most every 6 hours.
+    func loadTokenInfo(api: ProxmoxAPI, force: Bool = false) async {
+        if !force, let last = tokenCheckedAt, Date().timeIntervalSince(last) < 6 * 3600 { return }
+        do {
+            tokenExpiry = try await api.tokenExpiry()
+            tokenCheckedAt = Date()
+        } catch APIError.http(403, _) {
+            tokenExpiry = .unreadable("Proxmox didn't let the token read its own settings, so its expiry can't be checked.")
+            tokenCheckedAt = Date()
+        } catch {
+            // Keep what we knew; try again on the next refresh
+        }
+    }
+
     private func describe(_ error: Error) -> String {
+        // A 401 after the known expiry date: say so instead of a generic "invalid token"
+        if case APIError.http(401, _) = error, case .expires(let date) = tokenExpiry, date < Date() {
+            return "The API token expired on \(Fmt.dateTime(date)). Create a new token in Proxmox (Datacenter → Permissions → API Tokens) and enter it in Settings."
+        }
         if case APIError.untrustedCertificate(let fp) = error { untrustedFingerprint = fp }
         return error.localizedDescription
     }

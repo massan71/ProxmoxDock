@@ -21,6 +21,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("API token ID", text: $tokenIDDraft, prompt: Text("user@pam!proxmoxdock"))
                 SecureField("Secret", text: $secretDraft)
+                TokenExpiryRow()
                 Text("Datacenter → Permissions → API Tokens → Add. Viewing needs the PVEAuditor role; power actions need VM.PowerMgmt, snapshots VM.Snapshot (and VM.Snapshot.Rollback), backups VM.Backup and Datastore.AllocateSpace. The secret is stored in the Keychain.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
@@ -163,6 +164,27 @@ struct SettingsView: View {
             testResult = await store.testConnection()
             testing = false
             if store.untrustedFingerprint == nil { await store.refresh() }
+        }
+    }
+}
+
+/// The token's expiry as read from Proxmox (Proxmox VE 9.3 can require expiring tokens).
+struct TokenExpiryRow: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        switch store.tokenExpiry {
+        case .unknown:
+            EmptyView()
+        case .never:
+            Label("This token never expires", systemImage: "key").font(.caption).foregroundStyle(.secondary)
+        case .expires(let date):
+            let soon = date.timeIntervalSinceNow < 7 * 86400
+            Label(date < Date() ? "This token expired \(Fmt.dateTime(date))" : "This token expires \(Fmt.dateTime(date)) (\(Fmt.relative(date)))",
+                  systemImage: soon ? "exclamationmark.triangle.fill" : "key")
+                .font(.caption).foregroundStyle(soon ? Color.orange : Color.secondary)
+        case .unreadable(let reason):
+            Label(reason, systemImage: "key").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
