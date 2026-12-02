@@ -5,6 +5,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     case guests = "VMs & Containers"
     case storage = "Storage"
     case tasks = "Tasks"
+    case scripts = "Community Scripts"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -12,6 +13,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .guests: return "shippingbox"
         case .storage: return "externaldrive"
         case .tasks: return "list.bullet.rectangle"
+        case .scripts: return "square.and.arrow.down.on.square"
         }
     }
 }
@@ -44,6 +46,7 @@ struct ContentView: View {
                     case .guests: GuestsView()
                     case .storage: StorageView()
                     case .tasks: TasksView()
+                    case .scripts: ScriptsView()
                     }
                 }
                 if !store.tracked.isEmpty { TrackedTasksBar() }

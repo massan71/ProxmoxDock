@@ -14,6 +14,7 @@ A macOS Dock and menu bar app to monitor and manage a [Proxmox VE](https://www.p
 - **Guest details** (double-click): power actions, **snapshots** (take, with or without RAM; roll back, optionally starting the guest; delete), **backups** (list with date, storage, size, notes and PBS verification; protect, unprotect or delete) and **back up now** (vzdump with zstd to a storage of your choice, snapshot/suspend/stop mode)
 - **Performance charts** in their own windows: CPU, IO wait, load, memory and network for nodes; CPU, memory, network and disk I/O for VMs and containers — last hour, day, week, month or year, refreshed every minute, from Proxmox's own history (RRD)
 - **Consoles**: open a node's shell (xterm.js) or a VM (noVNC) or container (xterm.js) console in its own window — from the terminal button on a node, a guest's context menu or the guest details
+- **Community Scripts**: browse the [community-scripts.org](https://community-scripts.org) Proxmox VE Helper-Scripts (apps as containers or VMs, host tools, add-ons) with search and categories; **Copy and Open Shell** copies the official one-line command and opens the node's shell, where you paste it and press Return
 - **Storage**: usage of every storage, shared storage listed once
 - **Tasks**: tasks of the last 24 hours, with failed ones highlighted; tasks started from the app show their progress until they finish
 - Notifications for failed tasks, nodes going offline and new health problems
@@ -50,6 +51,10 @@ VMs report their addresses through the **QEMU guest agent**: install `qemu-guest
 ### Backups
 
 Every 30 minutes (and when you open a guest) ProxmoxDock lists the backups on every storage that holds them. A guest is reported when it isn't in any backup job (from Proxmox's own `not-backed-up` check) or when its newest backup is older than a threshold (7 days by default) — or it has never been backed up. Templates and guests tagged `nobackup` are skipped; the threshold, the job check and the tag are in **Settings → Backups**. Listing needs **Datastore.Audit** and the job check **Sys.Audit** (both in PVEAuditor); protecting a backup needs write access to the storage, deleting one **Datastore.Allocate** (or **VM.Backup** plus **Datastore.AllocateSpace**). Restoring is left to the Proxmox web interface.
+
+### Community Scripts
+
+The catalog comes from community-scripts.org's public metadata API (`db.community-scripts.org`, the same source as the official ProxmoxVE-Local app), refreshed once a day; the scripts themselves are in [community-scripts/ProxmoxVE](https://github.com/community-scripts/ProxmoxVE). Only scripts that run from a Proxmox VE node shell are listed (no deleted, disabled or in-development scripts, no add-ons meant to run inside a container or VM, no tools for other Proxmox products). ProxmoxDock never runs a script itself: it checks that the script file exists, shows the exact command with a link to its source, copies it and opens the node shell — you paste it, press Return and answer the installer's prompts. The commands run as root on the host, so read the source first, as with any installer. The console login rules above apply. This project is not affiliated with community-scripts.
 
 ### Performance charts
 
@@ -106,6 +111,8 @@ Sets the version, builds a clean universal Release, zips and verifies it, then a
 | `ProxmoxDock/SettingsView.swift` | Settings, including certificate review |
 | `ProxmoxDock/GuestConnect.swift` | Copy, SSH and browser shortcuts for guest IPs |
 | `ProxmoxDock/PerformanceView.swift` | Performance windows and charts |
+| `ProxmoxDock/CommunityScripts.swift` | community-scripts.org catalog: download, filtering, script paths and commands |
+| `ProxmoxDock/ScriptsView.swift` | Community Scripts section and script details |
 | `ProxmoxDock/ConsoleView.swift` | Console windows: login when needed, then noVNC or xterm.js |
 | `ProxmoxDock/MenuBarView.swift` | Menu bar icon and panel |
 | `ProxmoxDock/App.swift` | Entry point and Dock menu |
