@@ -237,12 +237,77 @@ struct ProxmoxAPI {
         ])
     }
 
+    // MARK: Creating guests
+
+    /// The next free VMID in the cluster.
+    func nextID() async throws -> Int {
+        let data = try await send(try request("/cluster/nextid"))
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if let n = obj?["data"] as? Int { return n }
+        if let s = obj?["data"] as? String, let n = Int(s) { return n }
+        throw APIError.decoding("nextid")
+    }
+
+    /// Enabled storage of a node that holds this content type (images, rootdir, iso, vztmpl, backup).
+    func storages(node: String, content: String) async throws -> [NodeStorage] {
+        try await get("/nodes/\(enc(node))/storage", query: [
+            URLQueryItem(name: "content", value: content),
+            URLQueryItem(name: "enabled", value: "1"),
+        ])
+    }
+
+    /// Volumes of one content type on a storage (ISO images, container templates).
+    func storageContent(node: String, storage: String, content: String) async throws -> [StorageVolume] {
+        try await get("/nodes/\(enc(node))/storage/\(enc(storage))/content", query: [URLQueryItem(name: "content", value: content)])
+    }
+
+    /// Bridges guests can be connected to (Linux, OVS and SDN bridges).
+    func bridges(node: String) async throws -> [String] {
+        struct Iface: Decodable { var iface: String? }
+        let list: [Iface] = try await get("/nodes/\(enc(node))/network", query: [URLQueryItem(name: "type", value: "any_bridge")])
+        return list.compactMap(\.iface).sorted()
+    }
+
+    /// Container templates Proxmox can download (pveam).
+    func appliances(node: String) async throws -> [Appliance] { try await get("/nodes/\(enc(node))/aplinfo") }
+
+    /// Downloads a container template to a storage (Datastore.AllocateTemplate).
+    func downloadTemplate(node: String, storage: String, template: String) async throws -> String {
+        try await task("/nodes/\(enc(node))/aplinfo", form: ["storage": storage, "template": template])
+    }
+
+    /// Creates a container or a VM; `params` are the Proxmox API parameters.
+    func createGuest(node: String, kind: Guest.Kind, params: [String: String]) async throws -> String {
+        try await task("/nodes/\(enc(node))/\(kind.rawValue)", form: params)
+    }
+
     // MARK: Health
 
     func zfsPools(node: String) async throws -> [ZFSPool] { try await get("/nodes/\(enc(node))/disks/zfs") }
     func disks(node: String) async throws -> [NodeDisk] { try await get("/nodes/\(enc(node))/disks/list") }
-    /// The cached list of available updates (does not run apt update); needs Sys.Modify.
+    /// The cached list of available updates (does not run apt update); needs Sys.Audit or Sys.Modify.
     func updates(node: String) async throws -> [AptPackage] { try await get("/nodes/\(enc(node))/apt/update") }
+    /// Important Proxmox package versions and the running kernel; needs Sys.Audit.
+    func packageVersions(node: String) async throws -> [PackageVersion] { try await get("/nodes/\(enc(node))/apt/versions") }
+    /// The log of a task (its owner, or Sys.Audit on the node).
+    func taskLog(node: String, upid: String, limit: Int = 500) async throws -> [String] {
+        struct Line: Decodable { var n: Int?; var t: String? }
+        let lines: [Line] = try await get("/nodes/\(enc(node))/tasks/\(enc(upid))/log", query: [URLQueryItem(name: "limit", value: String(limit))])
+        return lines.compactMap(\.t)
+    }
+
+    /// Reboots a node (Sys.PowerMgmt). Proxmox stops or migrates its guests first.
+    func rebootNode(_ node: String) async throws -> String {
+        try await task("/nodes/\(enc(node))/status", form: ["command": "reboot"])
+    }
+
+    /// The token's own effective privileges on one path (every token may read its own).
+    func privileges(path: String) async throws -> Set<String> {
+        let map: [String: [String: Int]] = try await get("/access/permissions", query: [URLQueryItem(name: "path", value: path)])
+        return Set(map[path]?.keys.map { $0 } ?? [])
+    }
+    /// Runs apt update on the node (a task); needs Sys.Modify.
+    func refreshPackageIndex(node: String) async throws -> String { try await task("/nodes/\(enc(node))/apt/update") }
     func cephHealth() async throws -> CephHealth { try await get("/cluster/ceph/status") }
 
     // MARK: Token
@@ -297,7 +362,7 @@ struct ProxmoxAPI {
     func rrd(_ target: ResourceTarget, timeframe: RRDTimeframe) async throws -> [RRDPoint] {
         let path: String
         switch target.kind {
-        case .node: path = "/nodes/\(enc(target.node))/rrddata"
+        case .node, .upgrade: path = "/nodes/\(enc(target.node))/rrddata"
         case .qemu: path = "/nodes/\(enc(target.node))/qemu/\(target.vmid ?? 0)/rrddata"
         case .lxc: path = "/nodes/\(enc(target.node))/lxc/\(target.vmid ?? 0)/rrddata"
         }

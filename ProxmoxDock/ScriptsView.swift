@@ -35,19 +35,34 @@ struct ScriptsView: View {
     @State private var category = ""
     @State private var kind: CommunityScript.Kind?
     @State private var selected: CommunityScript?
+    @State private var newOnly = false
+
+    private var newCount: Int { (model.catalog?.scripts ?? []).filter { $0.isNew() }.count }
 
     private var filtered: [CommunityScript] {
-        (model.catalog?.scripts ?? []).filter { s in
+        let list = (model.catalog?.scripts ?? []).filter { s in
+            (!newOnly || s.isNew()) &&
             (kind == nil || s.kind == kind) &&
             (category.isEmpty || s.categories.contains(category)) &&
             (search.isEmpty || s.name.localizedCaseInsensitiveContains(search) || s.summary.localizedCaseInsensitiveContains(search)
                 || s.slug.localizedCaseInsensitiveContains(search))
         }
+        // New: newest first
+        return newOnly ? list.sorted { ($0.created ?? "", $0.name) > ($1.created ?? "", $1.name) } : list
     }
 
     var body: some View {
         VStack(spacing: 0) {
             if let err = model.error { ErrorBanner(message: err) { model.error = nil } }
+            Picker("", selection: $newOnly) {
+                Text("All Scripts").tag(false)
+                Text("New (\(newCount))").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+            .padding(.top, 10)
+            .help("New: scripts added to community-scripts.org in the last 30 days, newest first")
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
                     ForEach(filtered) { s in
@@ -61,7 +76,12 @@ struct ScriptsView: View {
                 if model.catalog == nil && model.isLoading {
                     ProgressView("Loading community-scripts.org…")
                 } else if model.catalog != nil && filtered.isEmpty {
-                    ContentUnavailableView.search
+                    if newOnly && search.isEmpty {
+                        ContentUnavailableView("Nothing new", systemImage: "sparkles",
+                                               description: Text("No scripts were added in the last 30 days\(kind == nil && category.isEmpty ? "" : " with these filters")."))
+                    } else {
+                        ContentUnavailableView.search
+                    }
                 }
             }
             HStack {
@@ -121,6 +141,12 @@ struct ScriptCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(script.name).font(.headline).lineLimit(1)
+                    if script.isNew(days: 14) {
+                        Text("NEW").font(.caption2.weight(.bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(.green))
+                            .help(script.created.map { "Added \($0)" } ?? "")
+                    }
                     Spacer(minLength: 4)
                     Label(script.kind.label, systemImage: script.kind.icon).labelStyle(.iconOnly)
                         .foregroundStyle(.secondary).help(script.kind.label)
@@ -145,6 +171,7 @@ struct ScriptDetailView: View {
     @State private var node = ""
     @State private var fileExists: Bool?
     @State private var copied = false
+    @State private var confirmInstall = false
 
     private var current: CommunityScript.Variant { script.variants[min(variant, script.variants.count - 1)] }
     private var command: String { CommunityScript.command(for: current.path) }
@@ -158,6 +185,7 @@ struct ScriptDetailView: View {
                     HStack(spacing: 8) {
                         Label(script.kind.label, systemImage: script.kind.icon)
                         if !script.categories.isEmpty { Text(script.categories.joined(separator: ", ")) }
+                        if let c = script.created { Text("· added \(c)") }
                         if let u = script.updated { Text("· updated \(u)") }
                     }
                     .font(.caption).foregroundStyle(.secondary)
@@ -253,18 +281,37 @@ struct ScriptDetailView: View {
                 .frame(width: 200)
             }
             Spacer()
-            Button(copied ? "Copied" : "Copy Command") { copy() }
+            Menu {
+                Button(copied ? "Copied" : "Copy Command") { copy() }
+                Button("Copy and Open \(node.isEmpty ? "Node" : node) Shell") {
+                    copy()
+                    dismiss()
+                    if !node.isEmpty { openWindow(id: "console", value: ResourceTarget.node(node)) }
+                }
+                .disabled(node.isEmpty)
+            } label: {
+                Label("Manual", systemImage: "terminal")
+            }
+            .fixedSize()
             Button {
-                copy()
-                dismiss()
-                if !node.isEmpty { openWindow(id: "console", value: ResourceTarget.node(node)) }
-            } label: { Label("Copy and Open \(node.isEmpty ? "Node" : node) Shell", systemImage: "terminal") }
+                confirmInstall = true
+            } label: { Label("Install on \(node.isEmpty ? "Node" : node)", systemImage: "arrow.down.app.fill") }
             .buttonStyle(.borderedProminent)
             .disabled(node.isEmpty || fileExists == false)
-            .help("Copies the command; paste it in the shell with ⌘V and press Return")
+            .help("Opens the \(node) shell and starts the installer there")
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
         }
-        Text("In the shell, paste with ⌘V and press Return to start the installer.")
+        .confirmationDialog("Install \(script.name) on \(node)?", isPresented: $confirmInstall) {
+            Button("Install") {
+                copy()   // in case the shell prompt isn't detected
+                dismiss()
+                openWindow(id: "console", value: ResourceTarget.node(node, running: command))
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("ProxmoxDock opens the \(node) shell and runs the installer as root. Answer its questions there (Default or Advanced settings). Log in as root@pam if asked.")
+        }
+        Text("Install opens the node shell and starts the installer there; you follow and answer it in that window.")
             .font(.caption).foregroundStyle(.secondary)
     }
 

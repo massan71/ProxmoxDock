@@ -465,11 +465,16 @@ struct NodeDisk: Decodable, Identifiable, Hashable {
     }
 }
 
-/// GET /nodes/{node}/apt/update (cached list of available updates; needs Sys.Modify)
+/// GET /nodes/{node}/apt/update (cached list of available updates; needs Sys.Audit or Sys.Modify)
 struct AptPackage: Decodable, Identifiable, Hashable {
     var package: String
     var version: String
     var oldVersion: String?
+    var title: String?
+    var description: String?
+    var origin: String?
+    var priority: String?
+    var section: String?
     var id: String { package }
 
     init(from decoder: Decoder) throws {
@@ -477,6 +482,90 @@ struct AptPackage: Decodable, Identifiable, Hashable {
         package = c.string("Package") ?? ""
         version = c.string("Version") ?? ""
         oldVersion = c.string("OldVersion")
+        title = c.string("Title")
+        description = c.string("Description")
+        origin = c.string("Origin")
+        priority = c.string("Priority")
+        section = c.string("Section")
+    }
+
+    init(package: String, version: String, oldVersion: String?) {
+        self.package = package
+        self.version = version
+        self.oldVersion = oldVersion
+    }
+
+    /// A Linux kernel: the node needs a reboot to use it.
+    /// Kernel images and the meta packages that pull in a new one (not proxmox-kernel-helper).
+    var isKernel: Bool {
+        KernelStatus.kernelLabel(package) != nil || package == "proxmox-default-kernel"
+            || package.range(of: #"^(proxmox|pve)-kernel-\d+\.\d+$"#, options: .regularExpression) != nil
+    }
+    /// Packages from the Proxmox repositories (pve-manager, qemu-server, …).
+    var isProxmox: Bool { origin == "Proxmox" }
+    var summary: String { title ?? description?.components(separatedBy: "\n").first ?? "" }
+
+    // Sort helpers for Table columns
+    var oldVersionSort: String { oldVersion ?? "" }
+    var originSort: String { origin ?? "" }
+}
+
+/// GET /nodes/{node}/apt/versions: the important Proxmox packages and the running kernel.
+struct PackageVersion: Decodable, Hashable {
+    var package: String
+    var version: String?
+    var currentState: String?
+    var runningKernel: String?
+    var managerVersion: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        package = c.string("Package") ?? ""
+        version = c.string("Version")
+        currentState = c.string("CurrentState")
+        runningKernel = c.string("RunningKernel")
+        managerVersion = c.string("ManagerVersion")
+    }
+}
+
+/// Whether a node runs its newest installed kernel (if not, it needs a reboot).
+struct KernelStatus: Hashable {
+    var running: String               // "6.8.12-4-pve"
+    var newestInstalled: String?      // "6.8.12-5-pve"
+
+    var needsReboot: Bool {
+        guard let newest = newestInstalled.flatMap(Self.numeric), let run = Self.numeric(running) else { return false }
+        return Self.compare(newest, run) == .orderedDescending
+    }
+
+    init(running: String, newestInstalled: String?) {
+        self.running = running
+        self.newestInstalled = newestInstalled
+    }
+
+    init?(versions: [PackageVersion]) {
+        guard let running = versions.lazy.compactMap(\.runningKernel).first(where: { !$0.isEmpty }) else { return nil }
+        self.running = running
+        let installed = versions.filter { $0.currentState == "Installed" }.compactMap { Self.kernelLabel($0.package) }
+        newestInstalled = installed.max { Self.compare(Self.numeric($0) ?? [], Self.numeric($1) ?? []) == .orderedAscending }
+    }
+
+    /// "proxmox-kernel-6.8.12-4-pve-signed" → "6.8.12-4-pve"; nil for meta packages like "proxmox-kernel-6.8".
+    static func kernelLabel(_ package: String) -> String? {
+        package.range(of: #"\d+\.\d+\.\d+-\d+-pve"#, options: .regularExpression).map { String(package[$0]) }
+    }
+
+    static func kernelVersion(_ package: String) -> [Int]? { kernelLabel(package).flatMap(numeric) }
+
+    /// "6.8.12-4-pve" → [6, 8, 12, 4]
+    static func numeric(_ s: String) -> [Int]? {
+        let n = s.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return n.count >= 3 ? Array(n.prefix(4)) : nil
+    }
+
+    static func compare(_ a: [Int], _ b: [Int]) -> ComparisonResult {
+        for (x, y) in zip(a, b) where x != y { return x < y ? .orderedAscending : .orderedDescending }
+        return a.count == b.count ? .orderedSame : (a.count < b.count ? .orderedAscending : .orderedDescending)
     }
 }
 
@@ -708,4 +797,37 @@ enum TokenExpiry: Equatable {
     case never
     case expires(Date)
     case unreadable(String)
+}
+
+
+/// GET /nodes/{node}/storage/{storage}/content: one volume (ISO image, template, …).
+struct StorageVolume: Decodable, Identifiable, Hashable {
+    var volid: String
+    var size: Double?
+    var id: String { volid }
+    /// "local:iso/debian-13.iso" → "debian-13.iso"
+    var fileName: String { volid.split(separator: "/").last.map(String.init) ?? volid }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        volid = c.string("volid") ?? ""
+        size = c.double("size")
+    }
+}
+
+/// GET /nodes/{node}/aplinfo: a container template Proxmox can download.
+struct Appliance: Decodable, Identifiable, Hashable {
+    var template: String
+    var headline: String
+    var section: String
+    var os: String
+    var id: String { template }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        template = c.string("template") ?? ""
+        headline = c.string("headline") ?? ""
+        section = c.string("section") ?? ""
+        os = c.string("os") ?? ""
+    }
 }

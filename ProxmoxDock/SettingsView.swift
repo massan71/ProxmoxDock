@@ -89,10 +89,12 @@ struct SettingsView: View {
                 Toggle("Check for available updates (hourly)", isOn: $store.checkUpdates)
                 Toggle("Count available updates as a problem", isOn: $store.updatesAsProblem)
                     .disabled(!store.checkUpdates)
+                Toggle("Notify about new updates and needed reboots", isOn: $store.notifyUpdates)
+                    .disabled(!store.checkUpdates || !store.notify)
                 if let reason = store.updatesUnavailable, store.checkUpdates {
                     Text(reason).font(.caption).foregroundStyle(.orange)
                 } else {
-                    Text("Reads the list Proxmox refreshes itself; it doesn't run apt update. Needs Sys.Modify on /nodes.")
+                    Text("Reads the list Proxmox refreshes itself once a day; it doesn't run apt update (Refresh Package List in Updates does, with Sys.Modify). Needs Sys.Audit on /nodes (Sys.Modify on older Proxmox VE).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

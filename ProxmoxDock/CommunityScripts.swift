@@ -58,8 +58,26 @@ struct CommunityScript: Identifiable, Hashable, Codable {
     var arm64: Bool
     var privileged: Bool
     var updated: String?
+    /// When the script was added to the catalog ("yyyy-MM-dd")
+    var created: String?
 
     var id: String { slug }
+
+    var createdDate: Date? {
+        created.flatMap { Self.day.date(from: $0) }
+    }
+    /// Added in the last `days` days
+    func isNew(days: Int = 30, now: Date = Date()) -> Bool {
+        guard let d = createdDate else { return false }
+        return now.timeIntervalSince(d) <= Double(days) * 86400
+    }
+    private static let day: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 
     static let repoRaw = "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/"
     static let repoBlob = "https://github.com/community-scripts/ProxmoxVE/blob/main/"
@@ -96,6 +114,7 @@ private struct PBRecord: Decodable {
     var is_disabled: Bool?
     var is_deleted: Bool?
     var script_updated: String?
+    var script_created: String?
     var expand: Expand?
 
     struct Expand: Decodable {
@@ -140,6 +159,7 @@ private struct PBRecord: Decodable {
         is_disabled = c.bool("is_disabled")
         is_deleted = c.bool("is_deleted")
         script_updated = c.string("script_updated")
+        script_created = c.string("script_created")
         expand = try? c.decodeIfPresent(Expand.self, forKey: AnyCodingKey("expand"))
     }
 }
@@ -208,6 +228,7 @@ extension CommunityScript {
         arm64 = (r.architectures ?? []).contains("arm64")
         privileged = r.privileged ?? false
         updated = r.script_updated.map { String($0.prefix(10)) }
+        created = r.script_created.map { String($0.prefix(10)) }
     }
 }
 
@@ -285,5 +306,6 @@ struct CommunityCatalog: Codable {
         try? data.write(to: url, options: .atomic)
     }
 
-    var isStale: Bool { Date().timeIntervalSince(fetched) > 24 * 3600 }
+    /// A day old, or saved by a version that didn't keep the creation dates
+    var isStale: Bool { Date().timeIntervalSince(fetched) > 24 * 3600 || !scripts.contains { $0.created != nil } }
 }

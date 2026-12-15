@@ -4,23 +4,33 @@ import WebKit
 
 /// A node, VM or container shown in its own window (console or performance).
 struct ResourceTarget: Codable, Hashable, Identifiable {
-    enum Kind: String, Codable { case node, qemu, lxc }
+    /// `upgrade` is the node shell running the Proxmox upgrade command (apt dist-upgrade), as the
+    /// Upgrade button in the Proxmox Updates panel opens it.
+    enum Kind: String, Codable { case node, qemu, lxc, upgrade }
     var kind: Kind
     var node: String
     var vmid: Int?
     var name: String
+    /// A command typed into the node shell once it is ready (one-click installs)
+    var command: String? = nil
 
-    var id: String { "\(kind.rawValue)/\(node)/\(vmid ?? 0)" }
+    var id: String { "\(kind.rawValue)/\(node)/\(vmid ?? 0)" + (command.map { "/\($0.hashValue)" } ?? "") }
 
     var title: String {
         switch kind {
         case .node: return "Shell – \(node)"
+        case .upgrade: return "Upgrade – \(node)"
         case .qemu: return "\(name) (VM \(vmid ?? 0))"
         case .lxc: return "\(name) (CT \(vmid ?? 0))"
         }
     }
 
     static func node(_ name: String) -> ResourceTarget { ResourceTarget(kind: .node, node: name, vmid: nil, name: name) }
+    static func upgrade(_ name: String) -> ResourceTarget { ResourceTarget(kind: .upgrade, node: name, vmid: nil, name: name) }
+    /// The node shell, running `command` as soon as the shell prompt appears.
+    static func node(_ name: String, running command: String) -> ResourceTarget {
+        ResourceTarget(kind: .node, node: name, vmid: nil, name: name, command: command)
+    }
     static func guest(_ g: Guest) -> ResourceTarget {
         ResourceTarget(kind: g.kind == .qemu ? .qemu : .lxc, node: g.node, vmid: g.vmid, name: g.displayName)
     }
@@ -36,6 +46,8 @@ struct ResourceTarget: Codable, Hashable, Identifiable {
         switch kind {
         case .node:
             q += [URLQueryItem(name: "console", value: "shell"), URLQueryItem(name: "xtermjs", value: "1")]
+        case .upgrade:
+            q += [URLQueryItem(name: "console", value: "upgrade"), URLQueryItem(name: "xtermjs", value: "1")]
         case .qemu:
             q += [URLQueryItem(name: "console", value: "kvm"), URLQueryItem(name: "novnc", value: "1"),
                   URLQueryItem(name: "vmid", value: vmid.map(String.init)), URLQueryItem(name: "vmname", value: name),
@@ -80,8 +92,11 @@ struct ConsoleWindow: View {
                 .padding(10)
                 .background(.blue.opacity(0.10))
             }
+            if let command = target.command {
+                CommandBanner(command: command, state: model.commandState)
+            }
             if let url = target.url(base: store.baseURL), let login = ResourceTarget.loginURL(base: store.baseURL) {
-                ConsoleWebView(consoleURL: url, loginURL: login, model: model)
+                ConsoleWebView(consoleURL: url, loginURL: login, command: target.command, model: model)
             } else {
                 ContentUnavailableView("Server not configured", systemImage: "server.rack",
                                        description: Text("Set the server URL in Settings."))
@@ -107,6 +122,10 @@ struct ConsoleWindow: View {
 /// login page and switches to the console as soon as the ticket cookie appears.
 @MainActor
 final class ConsoleModel: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
+    enum CommandState: Equatable { case waiting, sent, timeout }
+    @Published var commandState: CommandState = .waiting
+    /// Typed into the shell once, when its prompt appears
+    var pendingCommand: String?
     @Published var isLoading = false
     @Published var problem: String?
     @Published var needsLogin = false
@@ -121,6 +140,48 @@ final class ConsoleModel: NSObject, ObservableObject, WKHTTPCookieStoreObserver 
     }
 
     func reload() { start() }
+
+    /// After the console page has loaded: waits for the shell to connect and show its prompt, then
+    /// sends the command as if typed (through the page's own terminal connection), followed by Return.
+    func runPendingCommand() {
+        guard let command = pendingCommand, commandState == .waiting, let webView,
+              webView.url?.query?.contains("console=shell") == true else { return }
+        guard let data = try? JSONEncoder().encode(command), let json = String(data: data, encoding: .utf8) else { return }
+        let js = """
+        (function(cmd) {
+          if (window.__pdockStarted) return; window.__pdockStarted = true;
+          var t0 = Date.now();
+          function post(m) { try { window.webkit.messageHandlers.proxmoxdock.postMessage(m); } catch (e) {} }
+          function cursorLine() {
+            var b = term.buffer.active, l = b.getLine(b.baseY + b.cursorY);
+            return l ? l.translateToString(true) : '';
+          }
+          function tick() {
+            try {
+              if (typeof term !== 'undefined' && term && typeof states !== 'undefined' && state === states.connected
+                  && /[#$]\\s*$/.test(cursorLine())) {
+                var data = cmd + '\\r';
+                socket.send('0:' + unescape(encodeURIComponent(data)).length.toString() + ':' + data);
+                post('sent');
+                return;
+              }
+            } catch (e) {}
+            if (Date.now() - t0 > 60000) { post('timeout'); return; }
+            setTimeout(tick, 500);
+          }
+          tick();
+        })(\(json));
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func commandMessage(_ body: String) {
+        switch body {
+        case "sent": commandState = .sent; pendingCommand = nil
+        case "timeout": commandState = .timeout
+        default: break
+        }
+    }
 
     private func route() async {
         guard let webView, let consoleURL, let loginURL else { return }
@@ -181,6 +242,7 @@ final class ConsoleModel: NSObject, ObservableObject, WKHTTPCookieStoreObserver 
 struct ConsoleWebView: NSViewRepresentable {
     let consoleURL: URL
     let loginURL: URL
+    var command: String? = nil
     let model: ConsoleModel
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
@@ -188,6 +250,7 @@ struct ConsoleWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        config.userContentController.add(WeakMessageHandler(context.coordinator), name: "proxmoxdock")
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
@@ -195,15 +258,21 @@ struct ConsoleWebView: NSViewRepresentable {
         model.webView = view
         model.consoleURL = consoleURL
         model.loginURL = loginURL
+        model.pendingCommand = command
         model.start()
         return view
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let model: ConsoleModel
         init(model: ConsoleModel) { self.model = model }
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let body = message.body as? String else { return }
+            Task { @MainActor in model.commandMessage(body) }
+        }
 
         func webView(_ webView: WKWebView, respondTo challenge: URLAuthenticationChallenge) async
             -> (URLSession.AuthChallengeDisposition, URLCredential?) {
@@ -227,7 +296,10 @@ struct ConsoleWebView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in model.isLoading = false }
+            Task { @MainActor in
+                model.isLoading = false
+                model.runPendingCommand()
+            }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -272,5 +344,42 @@ struct ConsoleWebView: NSViewRepresentable {
             alert.addButton(withTitle: "Cancel")
             return alert.runModal() == .alertFirstButtonReturn
         }
+    }
+}
+
+
+/// Avoids the retain cycle between WKUserContentController and the coordinator.
+final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(c, didReceive: message)
+    }
+}
+
+/// Above a console that runs a command: what will run and whether it has started.
+private struct CommandBanner: View {
+    let command: String
+    let state: ConsoleModel.CommandState
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            switch state {
+            case .waiting:
+                ProgressView().controlSize(.small)
+                Text("Waiting for the shell to run:").font(.callout)
+            case .sent:
+                Image(systemName: "play.circle.fill").foregroundStyle(.green)
+                Text("Started:").font(.callout)
+            case .timeout:
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("The shell prompt didn't appear, so nothing was run. The command is in the clipboard: paste it with ⌘V and press Return.")
+                    .font(.callout)
+            }
+            Text(command).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Spacer()
+        }
+        .padding(10)
+        .background(state == .timeout ? Color.orange.opacity(0.12) : Color.green.opacity(0.10))
     }
 }

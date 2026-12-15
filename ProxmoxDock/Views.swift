@@ -5,6 +5,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     case guests = "VMs & Containers"
     case storage = "Storage"
     case tasks = "Tasks"
+    case updates = "Updates"
     case scripts = "Community Scripts"
     var id: String { rawValue }
     var icon: String {
@@ -13,6 +14,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .guests: return "shippingbox"
         case .storage: return "externaldrive"
         case .tasks: return "list.bullet.rectangle"
+        case .updates: return "arrow.down.circle"
         case .scripts: return "square.and.arrow.down.on.square"
         }
     }
@@ -22,11 +24,19 @@ struct ContentView: View {
     @EnvironmentObject var store: Store
     @State private var selection: SidebarItem? = .overview
 
+    private func badge(for item: SidebarItem) -> Int {
+        switch item {
+        case .tasks: return store.failedTasks.count
+        case .updates: return store.totalUpdates
+        default: return 0
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             List(SidebarItem.allCases, selection: $selection) { item in
                 Label(item.rawValue, systemImage: item.icon)
-                    .badge(item == .tasks ? store.failedTasks.count : 0)
+                    .badge(badge(for: item))
                     .tag(item)
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
@@ -46,12 +56,18 @@ struct ContentView: View {
                     case .guests: GuestsView()
                     case .storage: StorageView()
                     case .tasks: TasksView()
+                    case .updates: UpdatesView()
                     case .scripts: ScriptsView()
                     }
                 }
                 if !store.tracked.isEmpty { TrackedTasksBar() }
             }
             .navigationTitle(selection?.rawValue ?? "Proxmox")
+            .onChange(of: store.requestedSection) { _, section in
+                guard let section else { return }
+                selection = section
+                store.requestedSection = nil
+            }
             .navigationSubtitle(store.lastUpdated.map { "Updated \($0.formatted(date: .omitted, time: .shortened))" } ?? "")
             .toolbar {
                 ToolbarItemGroup {
@@ -299,8 +315,12 @@ struct ProblemRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(problem.title).foregroundStyle(dismissed ? .secondary : .primary)
                 if !problem.detail.isEmpty { Text(problem.detail).font(.caption).foregroundStyle(.secondary) }
+                if !dismissed {
+                    Text(ProblemFix.advice(for: problem)).font(.caption).foregroundStyle(.tertiary)
+                }
             }
             Spacer()
+            ProblemFixMenu(problem: problem)
             if dismissed {
                 Button("Restore") { store.dismissed.remove(problem.id); store.updateDock() }
                     .buttonStyle(.borderless).font(.caption)
@@ -413,6 +433,7 @@ struct GuestsView: View {
     @State private var selection = Set<Guest.ID>()
     @State private var sortOrder = [KeyPathComparator(\Guest.vmid)]
     @State private var detail: Guest?
+    @State private var newGuest: NewGuestRequest?
     @State private var pendingPower: (guest: Guest, action: ProxmoxAPI.PowerAction)?
     @State private var confirmPower = false
 
@@ -483,8 +504,19 @@ struct GuestsView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 210)
             }
+            ToolbarItem {
+                Menu {
+                    Button { newGuest = NewGuestRequest(kind: .qemu) } label: { Label("New Virtual Machine…", systemImage: "desktopcomputer") }
+                    Button { newGuest = NewGuestRequest(kind: .lxc) } label: { Label("New Container…", systemImage: "shippingbox") }
+                } label: {
+                    Label("New", systemImage: "plus")
+                }
+                .help("Create a VM or a container")
+                .disabled(store.onlineNodes.isEmpty)
+            }
         }
         .sheet(item: $detail) { g in GuestDetailView(guestID: g.id) }
+        .sheet(item: $newGuest) { NewGuestView(kind: $0.kind) }
         .confirmationDialog(
             pendingPower.map { "\($0.action.title) \($0.guest.displayName)?" } ?? "",
             isPresented: $confirmPower
@@ -624,6 +656,7 @@ struct TasksView: View {
     @State private var failedOnly = false
     @State private var selection = Set<PVETask.ID>()
     @State private var sortOrder = [KeyPathComparator(\PVETask.startSort, order: .reverse)]
+    @State private var logTask: TaskLogRequest?
 
     var body: some View {
         let list = store.tasks.filter { !failedOnly || $0.isFailed }.sorted(using: sortOrder)
@@ -648,6 +681,10 @@ struct TasksView: View {
             }
         }
         .contextMenu(forSelectionType: PVETask.ID.self) { ids in
+            if ids.count == 1, let t = store.tasks.first(where: { ids.contains($0.upid) }) {
+                Button("Show Log…") { logTask = TaskLogRequest(node: t.node, upid: t.upid, title: "\(t.title) on \(t.node)") }
+                Divider()
+            }
             let failed = store.allProblems.filter { p in ids.contains { p.id == "task-\($0)" } }
             let open = failed.filter { !store.dismissed.contains($0.id) }
             if !open.isEmpty {
@@ -656,6 +693,7 @@ struct TasksView: View {
                 Button("Restore Problem") { failed.forEach { store.dismissed.remove($0.id) }; store.updateDock() }
             }
         }
+        .sheet(item: $logTask) { TaskLogSheet(request: $0) }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Toggle("Failed only", isOn: $failedOnly).toggleStyle(.checkbox)

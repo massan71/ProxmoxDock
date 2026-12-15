@@ -46,6 +46,8 @@ final class Store: ObservableObject {
     @Published var checkDisks: Bool { didSet { UserDefaults.standard.set(checkDisks, forKey: "checkDisks"); slowChecksDone = nil } }
     @Published var checkUpdates: Bool { didSet { UserDefaults.standard.set(checkUpdates, forKey: "checkUpdates"); slowChecksDone = nil } }
     @Published var updatesAsProblem: Bool { didSet { UserDefaults.standard.set(updatesAsProblem, forKey: "updatesAsProblem"); updateDock() } }
+    /// Notify when new updates appear on a node, or a node needs a reboot for a new kernel
+    @Published var notifyUpdates: Bool { didSet { UserDefaults.standard.set(notifyUpdates, forKey: "notifyUpdates") } }
     /// Warn when a guest's newest backup is older than this many days (0: off)
     @Published var backupMaxAgeDays: Int { didSet { UserDefaults.standard.set(backupMaxAgeDays, forKey: "backupMaxAgeDays"); updateDock() } }
     /// Guests with this tag are ignored by the backup checks
@@ -64,8 +66,19 @@ final class Store: ObservableObject {
     @Published var zfsPools: [String: [ZFSPool]] = [:]
     @Published var disks: [String: [NodeDisk]] = [:]
     @Published var updates: [String: [AptPackage]] = [:]
-    /// Why updates can't be checked (e.g. the token lacks Sys.Modify), or nil
+    /// Why updates can't be checked (e.g. the token lacks Sys.Audit), or nil
     @Published var updatesUnavailable: String?
+    /// Running and newest installed kernel per node
+    @Published var kernels: [String: KernelStatus] = [:]
+    @Published var updatesCheckedAt: Date?
+    @Published var isCheckingUpdates = false
+    /// Set to ask the main window to show a section (e.g. from a problem's fix)
+    @Published var requestedSection: SidebarItem?
+    /// Whether the token may run apt update on a node (Sys.Modify); missing while unknown
+    @Published var canRefreshPackageIndex: [String: Bool] = [:]
+    /// "node:package@version" already seen, so only new updates are notified (nil until the first check)
+    private var knownUpdates: Set<String>?
+    private var knownReboots: Set<String> = []
     @Published var ceph: CephHealth?
     /// "storage on node" for storage that isn't available on an online node
     @Published var unavailableStorage: [String] = []
@@ -127,6 +140,7 @@ final class Store: ObservableObject {
         checkDisks = d.object(forKey: "checkDisks") as? Bool ?? true
         checkUpdates = d.object(forKey: "checkUpdates") as? Bool ?? true
         updatesAsProblem = d.bool(forKey: "updatesAsProblem")
+        notifyUpdates = d.object(forKey: "notifyUpdates") as? Bool ?? true
         sshUser = d.string(forKey: "sshUser") ?? "root"
         backupMaxAgeDays = d.object(forKey: "backupMaxAgeDays") as? Int ?? 7
         backupIgnoreTag = d.string(forKey: "backupIgnoreTag") ?? "nobackup"
@@ -165,24 +179,31 @@ final class Store: ObservableObject {
         var out: [Problem] = []
         if case .expires(let date) = tokenExpiry, let p = Health.tokenProblem(expiry: date) { out.append(p) }
         for n in nodes where !n.online {
-            out.append(Problem(kind: .nodeOffline, title: "Node \(n.name) is offline", detail: "", id: "node-\(n.name)"))
+            out.append(Problem(kind: .nodeOffline, title: "Node \(n.name) is offline", detail: "", id: "node-\(n.name)", node: n.name))
         }
         if let cluster, cluster.type == "cluster", cluster.quorate == false {
             out.append(Problem(kind: .quorum, title: "Cluster \(cluster.name) has no quorum", detail: "", id: "quorum"))
         }
         for t in failedTasks {
             out.append(Problem(kind: .failedTask, title: "\(t.title) failed\(t.objectID.isEmpty ? "" : " (\(guestName(t.objectID)))")",
-                               detail: "\(t.node) · \(Fmt.relative(t.startDate)) · \(t.status ?? "")", id: "task-\(t.upid)"))
+                               detail: "\(t.node) · \(Fmt.relative(t.startDate)) · \(t.status ?? "")", id: "task-\(t.upid)",
+                               node: t.node, guestID: guests.first { String($0.vmid) == t.objectID }?.id, upid: t.upid))
         }
         for s in storages where s.available && s.total > 0 && s.fraction >= storageWarning {
             out.append(Problem(kind: .storageFull, title: "Storage \(s.storage) is \(Fmt.percent(s.fraction)) full",
-                               detail: "\(s.nodesLabel) · \(Fmt.bytes(s.total - s.used)) free", id: "storage-\(s.id)"))
+                               detail: "\(s.nodesLabel) · \(Fmt.bytes(s.total - s.used)) free", id: "storage-\(s.id)",
+                               node: s.nodes.first, storage: s.storage))
         }
         out += healthProblems
         if updatesAsProblem {
             for (node, list) in updates.sorted(by: { $0.key < $1.key }) where !list.isEmpty {
-                out.append(Problem(kind: .updates, title: "\(list.count) update(s) available on \(node)", detail: "", id: "updates-\(node)"))
+                out.append(Problem(kind: .updates, title: "\(list.count) update(s) available on \(node)", detail: "", id: "updates-\(node)", node: node))
             }
+        }
+        // A node running an older kernel than the one installed always needs attention
+        for (node, k) in kernels.sorted(by: { $0.key < $1.key }) where k.needsReboot {
+            out.append(Problem(kind: .reboot, title: "Reboot \(node) to use kernel \(k.newestInstalled ?? "")",
+                               detail: "Running \(k.running)", id: "reboot-\(node)-\(k.newestInstalled ?? "")", node: node))
         }
         return out
     }
@@ -457,27 +478,91 @@ final class Store: ObservableObject {
             disks = [:]
         }
 
-        if checkUpdates {
-            var found: [String: [AptPackage]] = [:]
-            var denied = false
-            await withTaskGroup(of: (String, Result<[AptPackage], Error>).self) { group in
-                for n in names {
-                    group.addTask {
-                        do { return (n, .success(try await api.updates(node: n))) } catch { return (n, .failure(error)) }
+        await loadUpdates(api: api, nodes: names)
+    }
+
+    /// Available updates and kernel status of each online node (hourly, or on demand).
+    func loadUpdates(api: ProxmoxAPI? = nil, nodes: [String]? = nil) async {
+        guard checkUpdates else {
+            updates = [:]
+            kernels = [:]
+            updatesUnavailable = nil
+            return
+        }
+        let api = api ?? self.api
+        let names = nodes ?? onlineNodes.map(\.name)
+        isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
+        // Nodes not checked this time keep their last result while they are online
+        let online = Set(onlineNodes.map(\.name))
+        var found = updates.filter { !names.contains($0.key) && online.contains($0.key) }
+        var kernelsFound = kernels.filter { !names.contains($0.key) && online.contains($0.key) }
+        var denied = false
+        await withTaskGroup(of: (String, Result<[AptPackage], Error>, KernelStatus?).self) { group in
+            for n in names {
+                group.addTask {
+                    let kernel = (try? await api.packageVersions(node: n)).flatMap(KernelStatus.init(versions:))
+                    if let privs = try? await api.privileges(path: "/nodes/\(n)") {
+                        await MainActor.run { self.canRefreshPackageIndex[n] = privs.contains("Sys.Modify") }
                     }
-                }
-                for await (n, result) in group {
-                    switch result {
-                    case .success(let list): found[n] = list
-                    case .failure(let error): if case APIError.http(403, _) = error { denied = true }
-                    }
+                    do { return (n, .success(try await api.updates(node: n)), kernel) } catch { return (n, .failure(error), kernel) }
                 }
             }
-            updates = found
-            updatesUnavailable = denied ? "The API token needs Sys.Modify on /nodes to read available updates." : nil
-        } else {
-            updates = [:]
-            updatesUnavailable = nil
+            for await (n, result, kernel) in group {
+                if let kernel { kernelsFound[n] = kernel }
+                switch result {
+                case .success(let list):
+                    found[n] = list.sorted { $0.package < $1.package }
+                    log.notice("Updates on \(n, privacy: .public): \(list.count) package(s)\(list.isEmpty ? "" : ": " + list.prefix(8).map(\.package).joined(separator: ", "), privacy: .public); kernel \(kernel.map { "\($0.running) → \($0.newestInstalled ?? "?")" } ?? "unknown", privacy: .public)")
+                case .failure(let error):
+                    log.error("Updates on \(n, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+                    if case APIError.http(403, _) = error { denied = true }
+                    if let old = updates[n] { found[n] = old }   // keep the last known list
+                }
+            }
+        }
+        updates = found
+        kernels = kernelsFound
+        updatesCheckedAt = Date()
+        updatesUnavailable = denied ? "The API token needs Sys.Audit on /nodes to read available updates (Sys.Modify on older Proxmox VE versions)." : nil
+        notifyUpdateChanges()
+        updateDock()
+    }
+
+    /// Reboots a node; guests are shut down (or migrated by HA) by Proxmox first.
+    func rebootNode(_ node: String) async {
+        await run("Reboot \(node)", node: node, privilege: "Sys.PowerMgmt on /nodes/\(node)") { try await $0.rebootNode(node) }
+    }
+
+    /// Runs apt update on a node (like Refresh in the Proxmox Updates panel), then reloads its list.
+    func refreshPackageIndex(node: String) async {
+        let ok = await run("Refresh package list on \(node)", node: node, privilege: "Sys.Modify on /nodes/\(node)") {
+            try await $0.refreshPackageIndex(node: node)
+        }
+        if ok { await loadUpdates(nodes: [node]) }
+    }
+
+    private func notifyUpdateChanges() {
+        let current = Set(updates.flatMap { node, list in list.map { "\(node):\($0.package)@\($0.version)" } })
+        let reboots = Set(kernels.filter(\.value.needsReboot).map { "\($0.key):\($0.value.newestInstalled ?? "")" })
+        defer {
+            knownUpdates = (knownUpdates ?? []).union(current)
+            knownReboots.formUnion(reboots)
+        }
+        guard let known = knownUpdates, notifyUpdates, notify, canNotify else { return }
+        for (node, list) in updates.sorted(by: { $0.key < $1.key }) {
+            let new = list.filter { !known.contains("\(node):\($0.package)@\($0.version)") }
+            guard !new.isEmpty else { continue }
+            let kernel = list.contains(where: \.isKernel) ? " (kernel included)" : ""
+            let names = new.prefix(4).map(\.package).joined(separator: ", ") + (new.count > 4 ? "…" : "")
+            post(id: "updates-\(node)-\(Date().timeIntervalSince1970)",
+                 title: "\(list.count) update\(list.count == 1 ? "" : "s") available on \(node)\(kernel)",
+                 body: "New: \(names)")
+        }
+        for r in reboots.subtracting(knownReboots) {
+            let node = String(r.split(separator: ":").first ?? "")
+            post(id: "reboot-\(r)", title: "\(node) needs a reboot",
+                 body: "Kernel \(kernels[node]?.newestInstalled ?? "") is installed but \(kernels[node]?.running ?? "an older one") is running.")
         }
     }
 
@@ -500,7 +585,7 @@ final class Store: ObservableObject {
         }
     }
 
-    private func describe(_ error: Error) -> String {
+    func describe(_ error: Error) -> String {
         // A 401 after the known expiry date: say so instead of a generic "invalid token"
         if case APIError.http(401, _) = error, case .expires(let date) = tokenExpiry, date < Date() {
             return "The API token expired on \(Fmt.dateTime(date)). Create a new token in Proxmox (Datacenter → Permissions → API Tokens) and enter it in Settings."
